@@ -1,0 +1,27 @@
+﻿{
+  "code": 200,
+  "status": "OK",
+  "data": {
+    "timings": {
+      "Fajr": "04:14",
+      "Dhuhr": "11:58",
+      "Asr": "15:31",
+      "Maghrib": "18:22",
+      "Isha": "19:35"
+    },
+    "date": {
+      "readable": "11 Apr 2026",
+      "gregorian": {
+        "date": "11-04-2026"
+      }
+    },
+    "meta": {
+      "timezone": "Africa/Cairo",
+      "method": {
+        "id": 3,
+        "name": "Muslim World League"
+      }
+    }
+  }
+}
+
