@@ -1,62 +1,44 @@
-﻿# AzkarV1 Chrome Extension
+﻿# AzkarV1 — أذكار ومواقيت الصلاة
 
-AzkarV1 is a Manifest V3 Chrome extension that provides:
-
-- A randomized Azkar popup (IDs 52-128 only)
-- A compact floating prayer reminder widget
-- GPS-first prayer times with city/country fallback
-- Daily prayer-time caching through Aladhan API
-- User settings saved in `chrome.storage.local`
+A Manifest V3 Chrome extension: gentle azkar reminders and a live prayer-time countdown.
 
 ## Features
 
-1. Azkar popup appears on a user-configurable timer (default 1 minute)
-2. Popup auto-hides after a short duration and does not overlap itself
-3. Popup text is selected randomly from `azkar.json` with strict ID range `52-128`
-4. Compact widget shows next prayer + live countdown
-5. At 15 minutes before prayer: widget turns red + one-time beep alert
-6. Location flow:
-   - Primary: `navigator.geolocation`
-   - Fallback: manual city/country input
+- **Popup dashboard**: Hijri date, next prayer hero with live countdown and progress since the
+  previous prayer, today's timetable (past / next / soon states), and a zikr card with shuffle & copy.
+- **Settings tab**: switches, segmented intervals (5–60 min), category filters, alert lead time,
+  sound preview, widget reset, GPS or city/country location, and calculation method.
+- **On-page prayer widget**: draggable, click to collapse into a pill, hover × to hide on that page.
+  Turns amber when the prayer is near. Rendered in a closed Shadow DOM, so page CSS can't break it
+  and it can't break the page.
+- **Zikr notifications**: shown only in the visible tab, one at a time across all tabs. On-screen time
+  scales with text length, and hovering pauses it (Esc closes). Quranic duas are shown in ﴿ ﴾ with
+  their surah and ayah reference.
+- **Prayer alerts**: a "prayer is near" notice and an "it's time for prayer now" notice, each with a
+  soft generated chime (optional).
+- **Light & dark mode**, RTL-first layout, keyboard and screen-reader support, reduced-motion support.
 
-## File Structure
+## Location & privacy
+
+Location is set from the popup only (GPS or city/country), never per website, so sites never
+trigger location prompts. City input is checked against the API before it replaces a working
+location. Times come from [Aladhan](https://aladhan.com) and are cached locally for yesterday,
+today and tomorrow.
+
+## Files
 
 ```text
 extension/
   manifest.json
-  background.js
-  content.js
-  popup.html
-  popup.js
-  styles.css
+  shared.js      helpers shared by all contexts (time math, formatting, azkar filtering, chime)
+  background.js  fetching, caching, location validation
+  content.js     widget + notifications (Shadow DOM)
+  content.css    styles injected into the shadow root
+  popup.html / popup.css / popup.js   dashboard + settings (also used as the options page)
   azkar.json
-  sample-api-response.json
-  sounds/
-    beep.mp3
 ```
 
-## API Configuration (Aladhan)
+## Load in Chrome
 
-- Method used: `method=3`
-- GPS URL:
-  - `https://api.aladhan.com/v1/timings/{date}?latitude={lat}&longitude={lng}&method=3`
-- City URL:
-  - `https://api.aladhan.com/v1/timingsByCity?city={city}&country={country}&method=3`
-
-Prayer times are fetched once per date and cached in `chrome.storage.local`.
-
-## Load Extension in Chrome
-
-1. Open `chrome://extensions`.
-2. Enable **Developer mode**.
-3. Click **Load unpacked**.
-4. Select: `C:\Users\PC\OneDrive\Documents\New project\extension`.
-
-## Notes
-
-- `sounds/beep.mp3` is a placeholder; the extension falls back to Web Audio if needed.
-- Settings panel includes required controls:
-  - Enable/disable popup
-  - Change popup interval
-  - Enable/disable sound
-  - Reset widget position
+1. Open `chrome://extensions` and turn on **Developer mode**.
+2. Click **Load unpacked** and pick this `extension` folder (or **Reload** if it's already loaded).
