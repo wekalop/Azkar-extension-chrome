@@ -2,6 +2,8 @@
 
 A lightweight Chrome extension that provides daily Islamic azkar reminders and accurate prayer times based on your location.
 
+**[Install from the Chrome Web Store](https://chromewebstore.google.com/detail/dfgallpiiognljchphiapbmoaifflmkg)**
+
 ---
 
 ## ✨ Features
