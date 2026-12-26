@@ -1,849 +1,493 @@
 ﻿(() => {
-  if (window.__AZKAR_V1_LOADED__) {
-    return;
-  }
+  if (window.__AZKAR_V1_LOADED__ || window.top !== window) return;
   window.__AZKAR_V1_LOADED__ = true;
 
-  const PRAYER_ORDER = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"];
-  const PRAYER_NAME_AR = {
-    Fajr: "الفجر",
-    Dhuhr: "الظهر",
-    Asr: "العصر",
-    Maghrib: "المغرب",
-    Isha: "العشاء"
-  };
-
-  const DEFAULT_SETTINGS = {
-    azkarEnabled: true,
-    azkarIntervalMinutes: 1,
-    prayerSoundEnabled: true
-  };
-  const POPUP_AUTO_HIDE_MS = 15 * 1000;
-  const AZKAR_MIN_ID = 52;
-  const AZKAR_MAX_ID = 128;
-
-  const SETTINGS_KEYS = Object.keys(DEFAULT_SETTINGS);
+  const S = globalThis.AzkarShared;
+  const SETTINGS_KEYS = Object.keys(S.DEFAULT_SETTINGS);
+  const SCHEDULER_TICK_MS = 15 * 1000;
+  const PRAYER_NOW_WINDOW_MS = 3 * 60 * 1000;
+  const MOON_SVG =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>';
 
   class AzkarApp {
     constructor() {
-      this.settings = { ...DEFAULT_SETTINGS };
-      this.azkarItems = [];
-      this.prayerCache = {};
-      this.widgetElements = null;
-      this.widget = null;
-      this.azkarIntervalId = null;
-      this.countdownIntervalId = null;
-      this.prayerRefreshIntervalId = null;
-      this.popupAutoHideTimeoutId = null;
-      this.currentAzkarPopup = null;
-      this.lastPrayerAlertKey = "";
-      this.tomorrowPrefetchRunning = false;
-      this.locationModal = null;
-      this.storageListener = null;
-      this.isShuttingDown = false;
+      this.settings = { ...S.DEFAULT_SETTINGS };
+      this.cache = {};
+      this.hasLocation = false;
+      this.allAzkar = [];
+      this.lastAzkarShownAt = 0;
+      this.alertKeys = { soon: "", now: "" };
+      this.hiddenOnThisPage = false;
+      this.timers = [];
+      this.toast = null;
+      this.dead = false;
     }
+
+    /* ---------------- Lifecycle ---------------- */
 
     async init() {
-      await this.loadInitialState();
-      await this.loadAzkarJson();
-      this.createPrayerWidget();
-      this.bindStorageListener();
-      await this.ensureLocation();
-      await this.refreshPrayerTimes(true);
-      this.startPrayerTimers();
-      this.applyAzkarSchedule();
-      this.updateWidgetText();
-    }
-
-    async loadInitialState() {
       const stored = await chrome.storage.local.get([
         ...SETTINGS_KEYS,
         "prayerTimesCache",
-        "lastPrayerAlertKey"
+        "locationMode",
+        "locationData",
+        "widgetPosition",
+        "lastAzkarShownAt",
+        "lastPrayerAlertKey",
+        "lastPrayerNowKey"
       ]);
 
       for (const key of SETTINGS_KEYS) {
-        if (typeof stored[key] !== "undefined") {
-          this.settings[key] = stored[key];
-        }
+        if (typeof stored[key] !== "undefined") this.settings[key] = stored[key];
+      }
+      this.cache = stored.prayerTimesCache || {};
+      this.hasLocation = Boolean(stored.locationMode && stored.locationData);
+      this.alertKeys = { soon: stored.lastPrayerAlertKey || "", now: stored.lastPrayerNowKey || "" };
+
+      // Don't greet every freshly opened page with a popup: start the clock instead.
+      this.lastAzkarShownAt = Number(stored.lastAzkarShownAt) || 0;
+      if (!this.lastAzkarShownAt) {
+        this.lastAzkarShownAt = Date.now();
+        await this.safeSet({ lastAzkarShownAt: this.lastAzkarShownAt });
       }
 
-      this.prayerCache = stored.prayerTimesCache || {};
-      this.lastPrayerAlertKey = stored.lastPrayerAlertKey || "";
+      await this.mount();
+      this.buildWidget(stored.widgetPosition);
+      this.applyWidgetVisibility();
+      this.updateWidget();
+
+      chrome.storage.onChanged.addListener(this.onStorageChanged);
+      window.addEventListener("resize", this.onResize, { passive: true });
+      document.addEventListener("visibilitychange", this.onVisibility);
+
+      this.timers.push(setInterval(() => this.updateWidget(), 1000));
+      this.timers.push(setInterval(() => this.maybeShowAzkar(), SCHEDULER_TICK_MS));
+
+      if (this.hasLocation && !this.cache[S.getDateKey(new Date())]?.timings) {
+        this.send({ type: "GET_PRAYER_TIMES" });
+      }
     }
 
-    async loadAzkarJson() {
+    async mount() {
+      this.host = document.createElement("azkarv1-root");
+      this.root = this.host.attachShadow({ mode: "closed" });
+
+      const style = document.createElement("style");
       try {
-        const response = await fetch(chrome.runtime.getURL("azkar.json"));
-        const payload = await response.json();
-        const list = Array.isArray(payload) ? payload : [];
-        this.azkarItems = list
-          .filter((item) => {
-            const id = Number(item?.id);
-            return Number.isInteger(id) && id >= AZKAR_MIN_ID && id <= AZKAR_MAX_ID;
-          })
-          .map((item) => ({
-            ...item,
-            text: this.normalizePopupText(item?.text),
-            source: this.normalizePopupText(item?.source)
-          }))
-          .filter((item) => item.text.length > 0);
+        style.textContent = await (await fetch(chrome.runtime.getURL("content.css"))).text();
       } catch (error) {
-        if (this.handleContextInvalidated(error)) {
-          return;
-        }
-        console.error("Azkar file failed to load", error);
-        this.azkarItems = [];
-      }
-    }
-
-    normalizePopupText(input) {
-      let text = String(input || "");
-      text = text.replace(/\\[nrt]/g, " ");
-      text = text.replace(/'\s*,\s*'/g, " ");
-      text = text.replace(/\\/g, "");
-      text = text.replace(/\s+/g, " ").trim();
-      return text;
-    }
-
-    createPrayerWidget() {
-      const widget = document.createElement("div");
-      widget.className = "azkarv1-widget";
-      widget.id = "azkarv1-widget";
-      widget.setAttribute("dir", "rtl");
-      widget.innerHTML = `
-        <div class="azkarv1-widget-header">
-          <span class="azkarv1-widget-title">الصلاة القادمة</span>
-        </div>
-        <div class="azkarv1-widget-row">
-          <span class="azkarv1-label">الصلاة</span>
-          <strong id="azkarv1-next-prayer">--</strong>
-        </div>
-        <div class="azkarv1-widget-row">
-          <span class="azkarv1-label">العد التنازلي</span>
-          <strong id="azkarv1-next-countdown">--:--:--</strong>
-        </div>
-      `;
-
-      document.documentElement.appendChild(widget);
-      this.widget = widget;
-      this.widgetElements = {
-        nextPrayer: widget.querySelector("#azkarv1-next-prayer"),
-        countdown: widget.querySelector("#azkarv1-next-countdown")
-      };
-
-      this.makeDraggable(widget, {
-        onDrop: async (position) => {
-          try {
-            await chrome.storage.local.set({ widgetPosition: position });
-          } catch (error) {
-            this.handleContextInvalidated(error);
-          }
-        }
-      });
-
-      this.applyWidgetPositionFromStorage();
-    }
-
-    async applyWidgetPositionFromStorage() {
-      try {
-        const stored = await chrome.storage.local.get(["widgetPosition"]);
-        if (stored.widgetPosition?.top != null && stored.widgetPosition?.left != null) {
-          this.widget.style.top = `${stored.widgetPosition.top}px`;
-          this.widget.style.left = `${stored.widgetPosition.left}px`;
-          this.widget.style.right = "auto";
-        }
-      } catch (error) {
-        this.handleContextInvalidated(error);
-      }
-    }
-
-    bindStorageListener() {
-      this.storageListener = async (changes, area) => {
-        if (area !== "local") {
-          return;
-        }
-
-        try {
-          let shouldRescheduleAzkar = false;
-          let shouldRepaintWidget = false;
-
-          for (const key of SETTINGS_KEYS) {
-            if (changes[key]) {
-              this.settings[key] = changes[key].newValue;
-              shouldRescheduleAzkar = true;
-            }
-          }
-
-          if (changes.widgetPosition?.newValue && this.widget) {
-            const { top, left } = changes.widgetPosition.newValue;
-            if (typeof top === "number" && typeof left === "number") {
-              this.widget.style.top = `${top}px`;
-              this.widget.style.left = `${left}px`;
-              this.widget.style.right = "auto";
-            }
-          }
-
-          if (changes.resetWidgetPositionToken && this.widget) {
-            const defaultLeft = Math.max(8, window.innerWidth - this.widget.offsetWidth - 24);
-            this.widget.style.top = "24px";
-            this.widget.style.right = "24px";
-            this.widget.style.left = "auto";
-            await chrome.storage.local.set({ widgetPosition: { top: 24, left: defaultLeft } });
-          }
-
-          if (changes.prayerTimesCache) {
-            this.prayerCache = changes.prayerTimesCache.newValue || {};
-            shouldRepaintWidget = true;
-          }
-
-          if (changes.locationMode || changes.locationData) {
-            shouldRepaintWidget = true;
-            await this.refreshPrayerTimes(true);
-          }
-
-          if (changes.lastPrayerAlertKey) {
-            this.lastPrayerAlertKey = changes.lastPrayerAlertKey.newValue || "";
-          }
-
-          if (shouldRescheduleAzkar) {
-            this.applyAzkarSchedule();
-          }
-
-          if (shouldRepaintWidget) {
-            this.updateWidgetText();
-          }
-        } catch (error) {
-          if (!this.handleContextInvalidated(error)) {
-            console.error("Storage listener error", error);
-          }
-        }
-      };
-
-      chrome.storage.onChanged.addListener(this.storageListener);
-    }
-
-    async ensureLocation() {
-      try {
-        // GPS is the primary source; if unavailable we force the manual city fallback UI.
-        const stored = await chrome.storage.local.get([
-          "locationMode",
-          "locationData",
-          "locationSetupDone"
-        ]);
-
-        if (stored.locationMode && stored.locationData) {
-          this.updateLocationLabel(stored.locationMode, stored.locationData);
-          return;
-        }
-
-        if (stored.locationSetupDone) {
-          this.showCityFallbackModal();
-          return;
-        }
-
-        try {
-          const gps = await this.requestGeolocation();
-          await chrome.storage.local.set({
-            locationMode: "gps",
-            locationData: gps,
-            locationSetupDone: true
-          });
-          this.updateLocationLabel("gps", gps);
-        } catch (_error) {
-          await chrome.storage.local.set({ locationSetupDone: true });
-          this.showCityFallbackModal();
-        }
-      } catch (error) {
-        this.handleContextInvalidated(error);
-      }
-    }
-
-    requestGeolocation() {
-      return new Promise((resolve, reject) => {
-        if (!navigator.geolocation) {
-          reject(new Error("GEOLOCATION_NOT_SUPPORTED"));
-          return;
-        }
-
-        navigator.geolocation.getCurrentPosition(
-          (position) => {
-            resolve({
-              latitude: Number(position.coords.latitude.toFixed(6)),
-              longitude: Number(position.coords.longitude.toFixed(6))
-            });
-          },
-          (error) => reject(error),
-          {
-            enableHighAccuracy: true,
-            timeout: 10000,
-            maximumAge: 300000
-          }
-        );
-      });
-    }
-
-    showCityFallbackModal() {
-      if (this.locationModal) {
-        return;
+        this.guard(error);
       }
 
-      const wrapper = document.createElement("div");
-      wrapper.className = "azkarv1-location-modal";
-      wrapper.setAttribute("dir", "rtl");
-      wrapper.innerHTML = `
-        <div class="azkarv1-location-card">
-          <h3>تحديد الموقع</h3>
-          <p>تعذر الوصول إلى GPS. ادخل المدينة والدولة للمتابعة.</p>
-          <label>المدينة
-            <input id="azkarv1-city-input" type="text" placeholder="Cairo" />
-          </label>
-          <label>الدولة
-            <input id="azkarv1-country-input" type="text" placeholder="Egypt" value="Egypt" />
-          </label>
-          <div class="azkarv1-location-actions">
-            <button id="azkarv1-save-city" type="button">حفظ</button>
-            <button id="azkarv1-retry-gps" type="button">اعادة محاولة GPS</button>
-          </div>
-          <small id="azkarv1-location-error"></small>
-        </div>
-      `;
-
-      document.documentElement.appendChild(wrapper);
-      this.locationModal = wrapper;
-
-      const cityInput = wrapper.querySelector("#azkarv1-city-input");
-      const countryInput = wrapper.querySelector("#azkarv1-country-input");
-      const errorLabel = wrapper.querySelector("#azkarv1-location-error");
-
-      wrapper.querySelector("#azkarv1-save-city").addEventListener("click", async () => {
-        try {
-          const city = cityInput.value.trim();
-          const country = countryInput.value.trim();
-
-          if (!city || !country) {
-            errorLabel.textContent = "الرجاء ادخال المدينة والدولة.";
-            return;
-          }
-
-          await chrome.storage.local.set({
-            locationMode: "city",
-            locationData: { city, country },
-            locationSetupDone: true
-          });
-
-          this.updateLocationLabel("city", { city, country });
-          this.removeLocationModal();
-          await this.refreshPrayerTimes(true);
-        } catch (error) {
-          this.handleContextInvalidated(error);
-        }
-      });
-
-      wrapper.querySelector("#azkarv1-retry-gps").addEventListener("click", async () => {
-        errorLabel.textContent = "";
-        try {
-          const gps = await this.requestGeolocation();
-          await chrome.storage.local.set({
-            locationMode: "gps",
-            locationData: gps,
-            locationSetupDone: true
-          });
-          this.updateLocationLabel("gps", gps);
-          this.removeLocationModal();
-          await this.refreshPrayerTimes(true);
-        } catch (error) {
-          if (this.handleContextInvalidated(error)) {
-            return;
-          }
-          errorLabel.textContent = "لم يتم السماح بالوصول إلى GPS.";
-        }
-      });
-    }
-
-    removeLocationModal() {
-      if (!this.locationModal) {
-        return;
-      }
-      this.locationModal.remove();
-      this.locationModal = null;
-    }
-
-    updateLocationLabel(mode, payload) {
-      void mode;
-      void payload;
-    }
-
-    async refreshPrayerTimes(force = false) {
-      if (this.isShuttingDown) {
-        return;
-      }
-
-      const today = this.getDateKey(new Date());
-      try {
-        const response = await this.safeSendMessage({
-          type: "GET_PRAYER_TIMES",
-          dateKey: today,
-          force
-        });
-
-        if (!response?.ok) {
-          if (response?.error === "LOCATION_REQUIRED") {
-            this.showCityFallbackModal();
-          }
-          return;
-        }
-
-        if (response.data?.dateKey) {
-          this.prayerCache[response.data.dateKey] = response.data;
-        }
-
-        this.updateWidgetText();
-      } catch (error) {
-        if (this.handleContextInvalidated(error)) {
-          return;
-        }
-        console.error("Prayer times refresh failed", error);
-      }
-    }
-
-    startPrayerTimers() {
-      this.stopPrayerTimers();
-
-      this.countdownIntervalId = window.setInterval(() => {
-        this.updateWidgetText();
-      }, 1000);
-
-      this.prayerRefreshIntervalId = window.setInterval(() => {
-        this.refreshPrayerTimes(false);
-      }, 60 * 1000);
-    }
-
-    stopPrayerTimers() {
-      if (this.countdownIntervalId) {
-        clearInterval(this.countdownIntervalId);
-      }
-      if (this.prayerRefreshIntervalId) {
-        clearInterval(this.prayerRefreshIntervalId);
-      }
-      this.countdownIntervalId = null;
-      this.prayerRefreshIntervalId = null;
-    }
-
-    updateWidgetText() {
-      if (!this.widgetElements) {
-        return;
-      }
-
-      const now = new Date();
-      const todayKey = this.getDateKey(now);
-      const todayData = this.prayerCache[todayKey];
-
-      if (!todayData?.timings) {
-        this.widgetElements.nextPrayer.textContent = "--";
-        this.widgetElements.countdown.textContent = "--:--:--";
-        return;
-      }
-
-      const nextPrayer = this.getNextPrayer(now, todayData);
-      if (!nextPrayer) {
-        this.widgetElements.nextPrayer.textContent = "--";
-        this.widgetElements.countdown.textContent = "--:--:--";
-        return;
-      }
-
-      const diff = nextPrayer.time.getTime() - now.getTime();
-      this.widgetElements.nextPrayer.textContent = PRAYER_NAME_AR[nextPrayer.name] || nextPrayer.name;
-      this.widgetElements.countdown.textContent = this.formatDuration(diff);
-
-      this.handlePrayerWarning(nextPrayer, diff);
-    }
-
-    getNextPrayer(now, todayData) {
-      const todayKey = todayData.dateKey;
-      const dayStart = new Date(`${todayKey}T00:00:00`);
-
-      for (const prayerName of PRAYER_ORDER) {
-        const prayerTime = this.combineTime(dayStart, todayData.timings[prayerName]);
-        if (prayerTime.getTime() > now.getTime()) {
-          return {
-            name: prayerName,
-            time: prayerTime,
-            dateKey: todayKey
-          };
-        }
-      }
-
-      const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-      const tomorrowKey = this.getDateKey(tomorrow);
-      const tomorrowData = this.prayerCache[tomorrowKey];
-      if (!tomorrowData && !this.tomorrowPrefetchRunning) {
-        // Needed for the "after Isha -> next prayer is tomorrow's Fajr" edge case.
-        this.prefetchTomorrow(tomorrowKey);
-      }
-
-      const fajrTime = tomorrowData?.timings?.Fajr || todayData.timings.Fajr;
-      return {
-        name: "Fajr",
-        time: this.combineTime(new Date(`${tomorrowKey}T00:00:00`), fajrTime),
-        dateKey: tomorrowKey
-      };
-    }
-
-    async prefetchTomorrow(tomorrowKey) {
-      this.tomorrowPrefetchRunning = true;
-      try {
-        const response = await this.safeSendMessage({
-          type: "GET_PRAYER_TIMES",
-          dateKey: tomorrowKey,
-          force: false
-        });
-        if (response?.ok && response.data?.dateKey) {
-          this.prayerCache[response.data.dateKey] = response.data;
-        }
-      } catch (error) {
-        if (this.handleContextInvalidated(error)) {
-          return;
-        }
-        console.error("Prefetch tomorrow prayer times failed", error);
-      } finally {
-        this.tomorrowPrefetchRunning = false;
-      }
-    }
-
-    async handlePrayerWarning(nextPrayer, diff) {
-      if (!this.widget) {
-        return;
-      }
-
-      const fifteenMinutes = 15 * 60 * 1000;
-      if (diff > 0 && diff <= fifteenMinutes) {
-        this.widget.classList.add("azkarv1-widget-warning");
-        const prayerKey = `${nextPrayer.dateKey}-${nextPrayer.name}`;
-
-        // One alert per prayer window, even across tabs/reloads via storage key.
-        if (prayerKey !== this.lastPrayerAlertKey) {
-          this.lastPrayerAlertKey = prayerKey;
-          try {
-            await chrome.storage.local.set({ lastPrayerAlertKey: prayerKey });
-          } catch (error) {
-            if (this.handleContextInvalidated(error)) {
-              return;
-            }
-          }
-          this.playReminderSound();
-        }
-      } else {
-        this.widget.classList.remove("azkarv1-widget-warning");
-      }
-    }
-
-    playReminderSound() {
-      if (!this.settings.prayerSoundEnabled) {
-        return;
-      }
-
-      const volume = 0.8;
-      let audio;
-      try {
-        audio = new Audio(chrome.runtime.getURL("sounds/beep.mp3"));
-      } catch (error) {
-        if (this.handleContextInvalidated(error)) {
-          return;
-        }
-        this.playOscillatorBeep(volume);
-        return;
-      }
-      audio.volume = volume;
-
-      audio.play().then(() => {
-        window.setTimeout(() => {
-          audio.pause();
-          audio.currentTime = 0;
-        }, 550);
-      }).catch(() => {
-        this.playOscillatorBeep(volume);
-      });
-    }
-
-    playOscillatorBeep(volume) {
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        const context = new AudioCtx();
-        const oscillator = context.createOscillator();
-        const gain = context.createGain();
-
-        oscillator.frequency.value = 880;
-        oscillator.type = "sine";
-        gain.gain.value = volume;
-
-        oscillator.connect(gain);
-        gain.connect(context.destination);
-
-        oscillator.start();
-        oscillator.stop(context.currentTime + 0.5);
-        oscillator.onended = () => context.close();
-      } catch (error) {
-        console.error("Oscillator beep failed", error);
-      }
-    }
-
-    applyAzkarSchedule() {
-      if (this.azkarIntervalId) {
-        clearInterval(this.azkarIntervalId);
-        this.azkarIntervalId = null;
-      }
-
-      if (!this.settings.azkarEnabled) {
-        this.removeAzkarPopup();
-        return;
-      }
-
-      // Interval is re-created every time settings change to prevent duplicate timers.
-      const intervalMs = Math.max(1, Number(this.settings.azkarIntervalMinutes) || 1) * 60 * 1000;
-      this.azkarIntervalId = window.setInterval(() => {
-        this.showAzkarPopup();
-      }, intervalMs);
-    }
-
-    showAzkarPopup() {
-      if (this.currentAzkarPopup || this.azkarItems.length === 0) {
-        return;
-      }
-
-      const item = this.getRandomAzkarItem();
-      if (!item) {
-        return;
-      }
-      const popup = document.createElement("div");
-      popup.className = "azkarv1-popup";
-      popup.setAttribute("dir", "rtl");
-      popup.innerHTML = `
-        <button class="azkarv1-popup-close" type="button" aria-label="close">×</button>
-        <h4>ذكر</h4>
-        <p class="azkarv1-popup-text">${this.escapeHtml(item.text || "")}</p>
-        <small class="azkarv1-popup-source">${this.escapeHtml(item.source || "")}</small>
-      `;
-
-      document.documentElement.appendChild(popup);
-      this.currentAzkarPopup = popup;
-
-      this.makeDraggable(popup, { onDrop: () => {} });
-
-      window.requestAnimationFrame(() => {
-        popup.classList.add("azkarv1-popup-visible");
-      });
-
-      popup.querySelector(".azkarv1-popup-close").addEventListener("click", () => {
-        this.removeAzkarPopup();
-      });
-
-      this.popupAutoHideTimeoutId = window.setTimeout(() => {
-        this.removeAzkarPopup();
-      }, POPUP_AUTO_HIDE_MS);
-    }
-
-    getRandomAzkarItem() {
-      const allowed = this.azkarItems.filter((item) => {
-        const id = Number(item?.id);
-        return Number.isInteger(id) && id >= AZKAR_MIN_ID && id <= AZKAR_MAX_ID;
-      });
-      if (allowed.length === 0) {
-        return null;
-      }
-      return allowed[Math.floor(Math.random() * allowed.length)];
-    }
-
-    removeAzkarPopup() {
-      if (!this.currentAzkarPopup) {
-        return;
-      }
-
-      if (this.popupAutoHideTimeoutId) {
-        clearTimeout(this.popupAutoHideTimeoutId);
-        this.popupAutoHideTimeoutId = null;
-      }
-
-      const popup = this.currentAzkarPopup;
-      this.currentAzkarPopup = null;
-      popup.classList.remove("azkarv1-popup-visible");
-      window.setTimeout(() => popup.remove(), 300);
-    }
-
-    makeDraggable(element, { onDrop }) {
-      let dragging = false;
-      let offsetX = 0;
-      let offsetY = 0;
-
-      const down = (event) => {
-        if (event.target.closest("button") || event.target.tagName === "INPUT") {
-          return;
-        }
-
-        dragging = true;
-        const rect = element.getBoundingClientRect();
-        const point = this.pointerPoint(event);
-        offsetX = point.x - rect.left;
-        offsetY = point.y - rect.top;
-
-        element.style.left = `${rect.left}px`;
-        element.style.top = `${rect.top}px`;
-        element.style.right = "auto";
-        element.classList.add("azkarv1-dragging");
-      };
-
-      const move = (event) => {
-        if (!dragging) {
-          return;
-        }
-        const point = this.pointerPoint(event);
-        const left = Math.max(8, Math.min(window.innerWidth - element.offsetWidth - 8, point.x - offsetX));
-        const top = Math.max(8, Math.min(window.innerHeight - element.offsetHeight - 8, point.y - offsetY));
-
-        element.style.left = `${left}px`;
-        element.style.top = `${top}px`;
-      };
-
-      const up = () => {
-        if (!dragging) {
-          return;
-        }
-        dragging = false;
-        element.classList.remove("azkarv1-dragging");
-
-        const rect = element.getBoundingClientRect();
-        Promise.resolve(onDrop({ top: Math.round(rect.top), left: Math.round(rect.left) }))
-          .catch((error) => {
-            this.handleContextInvalidated(error);
-          });
-      };
-
-      element.addEventListener("mousedown", down);
-      document.addEventListener("mousemove", move);
-      document.addEventListener("mouseup", up);
-
-      element.addEventListener("touchstart", down, { passive: true });
-      document.addEventListener("touchmove", move, { passive: true });
-      document.addEventListener("touchend", up);
-    }
-
-    pointerPoint(event) {
-      if (event.touches?.length) {
-        return {
-          x: event.touches[0].clientX,
-          y: event.touches[0].clientY
-        };
-      }
-
-      return {
-        x: event.clientX,
-        y: event.clientY
-      };
-    }
-
-    combineTime(day, hhmm) {
-      const [hoursRaw, minutesRaw] = String(hhmm || "00:00").split(":");
-      const hours = Number(hoursRaw) || 0;
-      const minutes = Number(minutesRaw) || 0;
-      return new Date(
-        day.getFullYear(),
-        day.getMonth(),
-        day.getDate(),
-        hours,
-        minutes,
-        0,
-        0
-      );
-    }
-
-    formatDuration(ms) {
-      const safeMs = Math.max(ms, 0);
-      const totalSeconds = Math.floor(safeMs / 1000);
-      const hours = String(Math.floor(totalSeconds / 3600)).padStart(2, "0");
-      const minutes = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, "0");
-      const seconds = String(totalSeconds % 60).padStart(2, "0");
-      return `${hours}:${minutes}:${seconds}`;
-    }
-
-    getDateKey(date) {
-      const y = date.getFullYear();
-      const m = String(date.getMonth() + 1).padStart(2, "0");
-      const d = String(date.getDate()).padStart(2, "0");
-      return `${y}-${m}-${d}`;
-    }
-
-    safeSendMessage(message) {
-      if (!this.isRuntimeAvailable()) {
-        throw new Error("Extension context invalidated.");
-      }
-      return chrome.runtime.sendMessage(message);
-    }
-
-    isRuntimeAvailable() {
-      try {
-        return Boolean(chrome?.runtime?.id);
-      } catch (_error) {
-        return false;
-      }
-    }
-
-    isContextInvalidatedError(error) {
-      const message = String(error?.message || error || "");
-      return message.toLowerCase().includes("extension context invalidated");
-    }
-
-    handleContextInvalidated(error) {
-      if (!this.isContextInvalidatedError(error) && this.isRuntimeAvailable()) {
-        return false;
-      }
-      this.shutdown();
-      return true;
+      this.layer = document.createElement("div");
+      this.layer.className = "layer";
+      this.root.append(style, this.layer);
+      document.documentElement.appendChild(this.host);
     }
 
     shutdown() {
-      if (this.isShuttingDown) {
+      if (this.dead) return;
+      this.dead = true;
+      this.timers.forEach(clearInterval);
+      try {
+        chrome.storage.onChanged.removeListener(this.onStorageChanged);
+      } catch (_error) {
+        // Context already gone.
+      }
+      window.removeEventListener("resize", this.onResize);
+      document.removeEventListener("visibilitychange", this.onVisibility);
+      this.host?.remove();
+    }
+
+    guard(error) {
+      const message = String(error?.message || error || "").toLowerCase();
+      let alive = false;
+      try {
+        alive = Boolean(chrome?.runtime?.id);
+      } catch (_error) {
+        alive = false;
+      }
+      if (!alive || message.includes("extension context invalidated")) {
+        this.shutdown();
+        return true;
+      }
+      return false;
+    }
+
+    async safeSet(values) {
+      try {
+        await chrome.storage.local.set(values);
+      } catch (error) {
+        this.guard(error);
+      }
+    }
+
+    async send(message) {
+      try {
+        return await chrome.runtime.sendMessage(message);
+      } catch (error) {
+        this.guard(error);
+        return null;
+      }
+    }
+
+    onStorageChanged = (changes, area) => {
+      if (area !== "local" || this.dead) return;
+
+      for (const key of SETTINGS_KEYS) {
+        if (changes[key]) this.settings[key] = changes[key].newValue;
+      }
+      if (changes.prayerTimesCache) this.cache = changes.prayerTimesCache.newValue || {};
+      if (changes.locationData) this.hasLocation = Boolean(changes.locationData.newValue);
+      if (changes.lastAzkarShownAt) this.lastAzkarShownAt = Number(changes.lastAzkarShownAt.newValue) || 0;
+      if (changes.lastPrayerAlertKey) this.alertKeys.soon = changes.lastPrayerAlertKey.newValue || "";
+      if (changes.lastPrayerNowKey) this.alertKeys.now = changes.lastPrayerNowKey.newValue || "";
+      if (changes.widgetPosition) this.applyPosition(changes.widgetPosition.newValue);
+      if (changes.resetWidgetPositionToken) {
+        this.hiddenOnThisPage = false;
+        this.applyPosition(null);
+      }
+      if (changes.widgetEnabled || changes.resetWidgetPositionToken) this.applyWidgetVisibility();
+      if (changes.widgetCollapsed) this.widget.classList.toggle("is-collapsed", Boolean(this.settings.widgetCollapsed));
+      if (changes.azkarEnabled && !this.settings.azkarEnabled && this.toast?.kind === "zikr") this.dismissToast();
+
+      this.updateWidget();
+    };
+
+    onResize = () => {
+      if (this.position) this.applyPosition(this.position);
+    };
+
+    onVisibility = () => {
+      if (!document.hidden) this.updateWidget();
+    };
+
+    /* ---------------- Widget ---------------- */
+
+    buildWidget(savedPosition) {
+      const widget = document.createElement("div");
+      widget.className = "widget";
+      widget.setAttribute("role", "button");
+      widget.setAttribute("tabindex", "0");
+      widget.innerHTML = `
+        <button class="w-hide" type="button" title="إخفاء في هذه الصفحة" aria-label="إخفاء الودجت في هذه الصفحة">×</button>
+        <div class="w-expanded">
+          <div class="w-row">
+            <span class="w-dot"></span>
+            <span class="w-label">القادمة</span>
+            <span class="w-name"></span>
+            <span class="w-time"></span>
+          </div>
+          <span class="w-count"></span>
+        </div>
+        <div class="w-compact">
+          <span class="w-dot"></span>
+          <span class="w-name"></span>
+          <span class="w-count-short"></span>
+        </div>
+      `;
+
+      this.widget = widget;
+      this.w = {
+        names: widget.querySelectorAll(".w-name"),
+        time: widget.querySelector(".w-time"),
+        count: widget.querySelector(".w-count"),
+        countShort: widget.querySelector(".w-count-short"),
+        label: widget.querySelector(".w-label")
+      };
+
+      widget.classList.toggle("is-collapsed", Boolean(this.settings.widgetCollapsed));
+      this.layer.appendChild(widget);
+      this.applyPosition(savedPosition);
+      this.enableDrag(widget);
+
+      widget.querySelector(".w-hide").addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.hiddenOnThisPage = true;
+        this.applyWidgetVisibility();
+      });
+
+      widget.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          this.onWidgetActivate();
+        }
+      });
+
+      requestAnimationFrame(() => requestAnimationFrame(() => widget.classList.add("is-ready")));
+    }
+
+    applyWidgetVisibility() {
+      this.widget.hidden = !this.settings.widgetEnabled || this.hiddenOnThisPage;
+    }
+
+    onWidgetActivate() {
+      if (!this.hasLocation) {
+        this.send({ type: "OPEN_SETTINGS" });
         return;
       }
-      this.isShuttingDown = true;
-
-      this.stopPrayerTimers();
-      if (this.azkarIntervalId) {
-        clearInterval(this.azkarIntervalId);
-        this.azkarIntervalId = null;
-      }
-
-      if (this.popupAutoHideTimeoutId) {
-        clearTimeout(this.popupAutoHideTimeoutId);
-        this.popupAutoHideTimeoutId = null;
-      }
-
-      if (this.storageListener && chrome?.storage?.onChanged?.hasListener?.(this.storageListener)) {
-        chrome.storage.onChanged.removeListener(this.storageListener);
-      }
-      this.storageListener = null;
-
-      this.removeAzkarPopup();
-      this.removeLocationModal();
+      const collapsed = !this.widget.classList.contains("is-collapsed");
+      this.widget.classList.toggle("is-collapsed", collapsed);
+      this.settings.widgetCollapsed = collapsed;
+      this.safeSet({ widgetCollapsed: collapsed });
+      if (this.position) requestAnimationFrame(() => this.applyPosition(this.position));
     }
 
-    clamp(value, min, max) {
-      return Math.max(min, Math.min(max, Number(value)));
+    applyPosition(position) {
+      const el = this.widget;
+      if (!position || typeof position.left !== "number" || typeof position.top !== "number") {
+        this.position = null;
+        el.style.left = "";
+        el.style.top = "";
+        el.style.bottom = "";
+        return;
+      }
+      const maxLeft = Math.max(8, window.innerWidth - el.offsetWidth - 8);
+      const maxTop = Math.max(8, window.innerHeight - el.offsetHeight - 8);
+      this.position = position;
+      el.style.left = `${Math.min(Math.max(8, position.left), maxLeft)}px`;
+      el.style.top = `${Math.min(Math.max(8, position.top), maxTop)}px`;
+      el.style.bottom = "auto";
     }
 
-    escapeHtml(input) {
-      return String(input)
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;")
-        .replaceAll("'", "&#39;");
+    enableDrag(el) {
+      let start = null;
+      let moved = false;
+
+      el.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || event.target.closest(".w-hide")) return;
+        const rect = el.getBoundingClientRect();
+        start = { x: event.clientX, y: event.clientY, left: rect.left, top: rect.top };
+        moved = false;
+        el.setPointerCapture(event.pointerId);
+      });
+
+      el.addEventListener("pointermove", (event) => {
+        if (!start) return;
+        const dx = event.clientX - start.x;
+        const dy = event.clientY - start.y;
+        if (!moved && Math.hypot(dx, dy) < 4) return;
+        if (!moved) {
+          moved = true;
+          el.classList.add("is-dragging");
+        }
+        const left = Math.min(Math.max(8, start.left + dx), window.innerWidth - el.offsetWidth - 8);
+        const top = Math.min(Math.max(8, start.top + dy), window.innerHeight - el.offsetHeight - 8);
+        el.style.left = `${left}px`;
+        el.style.top = `${top}px`;
+        el.style.bottom = "auto";
+      });
+
+      const end = () => {
+        if (!start) return;
+        start = null;
+        el.classList.remove("is-dragging");
+        if (moved) {
+          const rect = el.getBoundingClientRect();
+          this.position = { left: Math.round(rect.left), top: Math.round(rect.top) };
+          this.safeSet({ widgetPosition: this.position });
+        } else {
+          this.onWidgetActivate();
+        }
+      };
+
+      el.addEventListener("pointerup", end);
+      el.addEventListener("pointercancel", () => {
+        start = null;
+        el.classList.remove("is-dragging");
+      });
+    }
+
+    updateWidget() {
+      if (this.dead || !this.widget) return;
+      const now = new Date();
+      const { previous, next, needsTomorrow } = S.getPrayerWindow(now, this.cache);
+
+      if (!needsTomorrow) this.tomorrowRequested = false;
+      if (needsTomorrow && !this.tomorrowRequested) {
+        this.tomorrowRequested = true;
+        this.send({ type: "GET_PRAYER_TIMES", dateKey: S.getDateKey(S.addDays(now, 1)) });
+      }
+
+      if (!next) {
+        this.widget.classList.add("is-empty");
+        this.widget.classList.remove("is-soon");
+        this.w.label.textContent = "";
+        this.setNames(this.hasLocation ? "جارٍ التحميل…" : "حدد موقعك لعرض المواقيت");
+        this.w.countShort.textContent = "";
+        this.widget.setAttribute("aria-label", "حدد موقعك لعرض مواقيت الصلاة");
+        return;
+      }
+
+      const remaining = next.time.getTime() - now.getTime();
+      const alertMs = (Number(this.settings.prayerAlertMinutes) || 15) * 60000;
+      const soon = remaining > 0 && remaining <= alertMs;
+      const name = S.PRAYER_NAME_AR[next.name];
+
+      this.widget.classList.remove("is-empty");
+      this.widget.classList.toggle("is-soon", soon);
+      this.w.label.textContent = soon ? "قريبًا" : "القادمة";
+      this.setNames(name);
+      this.w.time.textContent = S.formatTimeFromDate(next.time);
+      this.w.count.textContent = S.formatCountdown(remaining);
+      this.w.countShort.textContent = remaining < 3600000 ? S.formatCountdown(remaining) : S.formatCountdownShort(remaining);
+      this.widget.setAttribute("aria-label", `صلاة ${name} بعد ${S.formatCountdownShort(remaining)}. اضغط للتصغير أو التكبير`);
+
+      this.checkPrayerAlerts(previous, next, remaining, soon, now);
+    }
+
+    setNames(text) {
+      this.w.names.forEach((n) => {
+        if (n.textContent !== text) n.textContent = text;
+      });
+    }
+
+    /* ---------------- Alerts ---------------- */
+
+    checkPrayerAlerts(previous, next, remaining, soon, now) {
+      if (document.hidden) return;
+
+      if (soon) {
+        const key = `${next.dateKey}-${next.name}`;
+        if (key !== this.alertKeys.soon) {
+          this.alertKeys.soon = key;
+          this.safeSet({ lastPrayerAlertKey: key });
+          this.showPrayerToast({
+            soon: true,
+            title: `اقترب موعد صلاة ${S.PRAYER_NAME_AR[next.name]}`,
+            sub: `بعد ${S.formatCountdownShort(remaining)} · ${S.formatTimeFromDate(next.time)}`
+          });
+        }
+      }
+
+      if (previous && now - previous.time >= 0 && now - previous.time < PRAYER_NOW_WINDOW_MS) {
+        const key = `${previous.dateKey}-${previous.name}`;
+        if (key !== this.alertKeys.now) {
+          this.alertKeys.now = key;
+          this.safeSet({ lastPrayerNowKey: key });
+          this.showPrayerToast({
+            soon: false,
+            title: `حان الآن موعد صلاة ${S.PRAYER_NAME_AR[previous.name]}`,
+            sub: "أقِم صلاتك، تقبّل الله منك"
+          });
+        }
+      }
+    }
+
+    /* ---------------- Azkar ---------------- */
+
+    async loadAzkar() {
+      if (this.allAzkar.length) return;
+      try {
+        const res = await fetch(chrome.runtime.getURL("azkar.json"));
+        this.allAzkar = S.filterAzkar(await res.json(), []);
+      } catch (error) {
+        this.guard(error);
+      }
+    }
+
+    async maybeShowAzkar() {
+      if (this.dead || !this.settings.azkarEnabled || document.hidden || this.toast) return;
+      if (document.fullscreenElement) return;
+
+      const intervalMs = Math.max(1, Number(this.settings.azkarIntervalMinutes) || 10) * 60000;
+      if (Date.now() - this.lastAzkarShownAt < intervalMs) return;
+
+      // Claim the slot first so other open tabs don't show one too.
+      this.lastAzkarShownAt = Date.now();
+      await this.safeSet({ lastAzkarShownAt: this.lastAzkarShownAt });
+
+      await this.loadAzkar();
+      const wanted = this.settings.azkarCategories || [];
+      const pool = wanted.length ? this.allAzkar.filter((z) => wanted.includes(z.category)) : this.allAzkar;
+      const item = S.pickRandom(pool.length ? pool : this.allAzkar, this.lastZikrId);
+      if (!item) return;
+      this.lastZikrId = item.id;
+      this.showZikrToast(item);
+    }
+
+    showZikrToast(item) {
+      // Longer azkar stay on screen longer: ~1s per 14 characters, 12–45s.
+      const seconds = Math.min(45, Math.max(12, Math.round(item.text.length / 14)));
+      const count = S.formatCount(item.count);
+      const toast = this.createToast("zikr", seconds, `
+        <div class="t-inner">
+          <div class="t-head">
+            <span class="t-orn" aria-hidden="true">۞</span>
+            <span class="t-cat"></span>
+            <button class="t-close" type="button" aria-label="إغلاق">×</button>
+          </div>
+          <p class="t-text"></p>
+          <div class="t-foot">
+            ${count ? `<span class="t-count">${count}</span>` : ""}
+            <span class="t-ref"></span>
+          </div>
+        </div>
+        <div class="t-progress"><span></span></div>
+      `);
+      toast.querySelector(".t-cat").textContent =
+        (item.category || "ذكر").replace("أذكار بعد السلام من الصلاة المفروضة", "أذكار بعد الصلاة");
+      toast.querySelector(".t-ref").textContent = item.reference || "";
+      toast.querySelector(".t-text").textContent = item.text;
+    }
+
+    showPrayerToast({ soon, title, sub }) {
+      if (this.settings.prayerSoundEnabled) S.playChime();
+      const toast = this.createToast(soon ? "soon" : "now", soon ? 14 : 30, `
+        <div class="t-inner">
+          <span class="t-icon">${MOON_SVG}</span>
+          <div class="t-body">
+            <p class="t-title"></p>
+            <p class="t-sub"></p>
+          </div>
+          <button class="t-close" type="button" aria-label="إغلاق">×</button>
+        </div>
+        <div class="t-progress"><span></span></div>
+      `);
+      toast.classList.add("is-prayer");
+      toast.classList.toggle("is-soon", soon);
+      toast.querySelector(".t-title").textContent = title;
+      toast.querySelector(".t-sub").textContent = sub;
+    }
+
+    createToast(kind, seconds, html) {
+      this.dismissToast(true);
+
+      const toast = document.createElement("div");
+      toast.className = "toast";
+      toast.setAttribute("role", kind === "zikr" ? "status" : "alert");
+      toast.style.setProperty("--duration", `${seconds}s`);
+      toast.innerHTML = html;
+      this.layer.appendChild(toast);
+      this.toast = { el: toast, kind };
+
+      toast.querySelector(".t-close").addEventListener("click", () => this.dismissToast());
+      toast.querySelector(".t-progress span").addEventListener("animationend", () => {
+        if (this.toast?.el === toast) this.dismissToast();
+      });
+      toast.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") this.dismissToast();
+      });
+
+      requestAnimationFrame(() => requestAnimationFrame(() => toast.classList.add("is-visible")));
+      return toast;
+    }
+
+    dismissToast(immediate = false) {
+      if (!this.toast) return;
+      const { el } = this.toast;
+      this.toast = null;
+      if (immediate) {
+        el.remove();
+        return;
+      }
+      el.classList.add("is-leaving");
+      setTimeout(() => el.remove(), 240);
     }
   }
 
   const app = new AzkarApp();
   app.init().catch((error) => {
-    if (!app.handleContextInvalidated(error)) {
-      console.error("AzkarV1 initialization failed", error);
-    }
+    if (!app.guard(error)) console.error("AzkarV1 failed to start", error);
   });
 })();

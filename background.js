@@ -1,44 +1,43 @@
-﻿const PRAYER_KEYS = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"];
-const DEFAULT_SETTINGS = {
-  azkarEnabled: true,
-  azkarIntervalMinutes: 1,
-  prayerSoundEnabled: true
-};
+﻿importScripts("shared.js");
+
+const { DEFAULT_SETTINGS, PRAYER_ORDER, getDateKey, addDays } = self.AzkarShared;
 
 const DAILY_ALARM_NAME = "azkarv1-daily-prayer-sync";
-const activeFetchByDate = new Map();
+const activeFetches = new Map();
 
-chrome.runtime.onInstalled.addListener(async () => {
+chrome.runtime.onInstalled.addListener(async (details) => {
   await initializeDefaults();
   await ensureAlarm();
-  try {
-    await ensurePrayerTimesForDate(getDateKey(new Date()));
-  } catch (_error) {
-    // Location may not be set yet on first install.
+  await syncPrayerTimes().catch(() => {});
+
+  // First run: open the settings page so the user can set their location right away.
+  if (details.reason === "install") {
+    chrome.runtime.openOptionsPage().catch(() => {});
   }
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await ensureAlarm();
+  await syncPrayerTimes().catch(() => {});
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name !== DAILY_ALARM_NAME) {
-    return;
-  }
-  try {
-    await ensurePrayerTimesForDate(getDateKey(new Date()));
-  } catch (_error) {
-    // Skip silently until location is configured.
+  if (alarm.name !== DAILY_ALARM_NAME) return;
+  await syncPrayerTimes().catch(() => {});
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.calcMethod || changes.locationData || changes.locationMode) {
+    // Cached days carry their method + location signature, so stale entries refetch on their own.
+    syncPrayerTimes(false).catch(() => {});
   }
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   handleMessage(message)
     .then((payload) => sendResponse({ ok: true, ...payload }))
-    .catch((error) => {
-      sendResponse({ ok: false, error: error.message || "UNKNOWN_ERROR" });
-    });
+    .catch((error) => sendResponse({ ok: false, error: error.message || "UNKNOWN_ERROR" }));
   return true;
 });
 
@@ -50,26 +49,36 @@ async function handleMessage(message) {
       return { data };
     }
     case "FORCE_REFRESH_PRAYER_TIMES": {
-      const today = getDateKey(new Date());
-      const data = await ensurePrayerTimesForDate(today, true);
+      const data = await syncPrayerTimes(true);
       return { data };
     }
-    case "SAVE_LOCATION": {
-      const { mode, payload } = message;
-      if (!mode || !payload) {
-        throw new Error("INVALID_LOCATION_PAYLOAD");
-      }
+    case "SET_LOCATION": {
+      // Validate the location against the API first, then commit it — so a typo never
+      // replaces a working location.
+      const { mode, data: locationData } = message;
+      if (!mode || !locationData) throw new Error("INVALID_LOCATION_PAYLOAD");
+      const { calcMethod } = await chrome.storage.local.get(["calcMethod"]);
+      const method = Number(calcMethod) || DEFAULT_SETTINGS.calcMethod;
+      const todayKey = getDateKey(new Date());
+      const result = await fetchPrayerTimes(todayKey, mode, locationData, method);
+      result.locationSig = locationSignature(mode, locationData);
+      const { prayerTimesCache = {} } = await chrome.storage.local.get(["prayerTimesCache"]);
+      prayerTimesCache[todayKey] = result;
       await chrome.storage.local.set({
         locationMode: mode,
-        locationData: payload,
-        locationSetupDone: true
+        locationData,
+        locationSetupDone: true,
+        prayerTimesCache
       });
-      const today = getDateKey(new Date());
-      const data = await ensurePrayerTimesForDate(today, true);
-      return { data };
+      return { data: result };
     }
-    case "GET_DEFAULT_SETTINGS": {
-      return { defaults: DEFAULT_SETTINGS };
+    case "OPEN_SETTINGS": {
+      try {
+        await chrome.action.openPopup();
+      } catch (_error) {
+        await chrome.runtime.openOptionsPage();
+      }
+      return {};
     }
     default:
       throw new Error("UNSUPPORTED_MESSAGE_TYPE");
@@ -77,145 +86,124 @@ async function handleMessage(message) {
 }
 
 async function initializeDefaults() {
-  const keys = [
-    ...Object.keys(DEFAULT_SETTINGS),
-    "prayerTimesCache",
-    "locationMode",
-    "locationData",
-    "locationSetupDone"
-  ];
-
-  const stored = await chrome.storage.local.get(keys);
+  const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_SETTINGS), "prayerTimesCache"]);
   const updates = {};
-
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-    if (typeof stored[key] === "undefined") {
-      updates[key] = value;
-    }
+    if (typeof stored[key] === "undefined") updates[key] = value;
   }
-
-  if (!stored.prayerTimesCache) {
-    updates.prayerTimesCache = {};
-  }
-
-  if (Object.keys(updates).length > 0) {
-    await chrome.storage.local.set(updates);
-  }
+  if (!stored.prayerTimesCache) updates.prayerTimesCache = {};
+  if (Object.keys(updates).length > 0) await chrome.storage.local.set(updates);
 }
 
 async function ensureAlarm() {
   const existing = await chrome.alarms.get(DAILY_ALARM_NAME);
-  if (existing) {
-    return;
+  if (!existing) {
+    chrome.alarms.create(DAILY_ALARM_NAME, { delayInMinutes: 1, periodInMinutes: 60 });
   }
+}
 
-  chrome.alarms.create(DAILY_ALARM_NAME, {
-    delayInMinutes: 1,
-    periodInMinutes: 60
-  });
+// Fetches today + tomorrow (so the "after Isha" countdown is accurate) and prunes old days.
+async function syncPrayerTimes(force = false) {
+  const now = new Date();
+  const todayKey = getDateKey(now);
+  const today = await ensurePrayerTimesForDate(todayKey, force);
+  await ensurePrayerTimesForDate(getDateKey(addDays(now, 1)), force).catch(() => {});
+  await pruneCache(getDateKey(addDays(now, -1)));
+  return today;
+}
+
+async function pruneCache(oldestKeptKey) {
+  const { prayerTimesCache = {} } = await chrome.storage.local.get(["prayerTimesCache"]);
+  let changed = false;
+  for (const key of Object.keys(prayerTimesCache)) {
+    if (key < oldestKeptKey) {
+      delete prayerTimesCache[key];
+      changed = true;
+    }
+  }
+  if (changed) await chrome.storage.local.set({ prayerTimesCache });
+}
+
+function locationSignature(mode, data) {
+  if (mode === "gps") return `gps:${data?.latitude},${data?.longitude}`;
+  return `city:${data?.city}|${data?.country}`.toLowerCase();
 }
 
 async function ensurePrayerTimesForDate(dateKey, force = false) {
-  const storage = await chrome.storage.local.get([
-    "prayerTimesCache",
-    "locationMode",
-    "locationData"
-  ]);
-
-  const cache = storage.prayerTimesCache || {};
-  // Fetch at most once per date unless explicitly forced.
-  if (!force && cache[dateKey]?.timings) {
-    return cache[dateKey];
-  }
-
+  const storage = await chrome.storage.local.get(["prayerTimesCache", "locationMode", "locationData", "calcMethod"]);
   if (!storage.locationMode || !storage.locationData) {
     throw new Error("LOCATION_REQUIRED");
   }
 
-  if (activeFetchByDate.has(dateKey)) {
-    return activeFetchByDate.get(dateKey);
+  const method = Number(storage.calcMethod) || DEFAULT_SETTINGS.calcMethod;
+  const signature = locationSignature(storage.locationMode, storage.locationData);
+  const cached = storage.prayerTimesCache?.[dateKey];
+
+  // Re-use the cached day only if it was fetched with the same location and method.
+  if (!force && cached?.timings && cached.method === method && cached.locationSig === signature) {
+    return cached;
   }
 
-  const fetchPromise = fetchPrayerTimes(dateKey, {
-    mode: storage.locationMode,
-    data: storage.locationData
-  }).then(async (result) => {
-    const refreshed = await chrome.storage.local.get(["prayerTimesCache"]);
-    const refreshedCache = refreshed.prayerTimesCache || {};
-    refreshedCache[dateKey] = result;
-    await chrome.storage.local.set({ prayerTimesCache: refreshedCache });
-    return result;
-  }).finally(() => {
-    activeFetchByDate.delete(dateKey);
-  });
+  const fetchKey = `${dateKey}|${method}|${signature}`;
+  if (activeFetches.has(fetchKey)) return activeFetches.get(fetchKey);
 
-  activeFetchByDate.set(dateKey, fetchPromise);
-  return fetchPromise;
+  const promise = fetchPrayerTimes(dateKey, storage.locationMode, storage.locationData, method)
+    .then(async (result) => {
+      result.locationSig = signature;
+      const { prayerTimesCache = {} } = await chrome.storage.local.get(["prayerTimesCache"]);
+      prayerTimesCache[dateKey] = result;
+      await chrome.storage.local.set({ prayerTimesCache });
+      return result;
+    })
+    .finally(() => activeFetches.delete(fetchKey));
+
+  activeFetches.set(fetchKey, promise);
+  return promise;
 }
 
-async function fetchPrayerTimes(dateKey, location) {
-  const dateParam = toApiDate(dateKey);
+async function fetchPrayerTimes(dateKey, mode, data, method) {
+  const [y, m, d] = dateKey.split("-");
+  const dateParam = `${d}-${m}-${y}`;
   let url;
-  let source;
 
-  if (location.mode === "gps") {
-    const { latitude, longitude } = location.data;
+  if (mode === "gps") {
+    const { latitude, longitude } = data;
     if (typeof latitude !== "number" || typeof longitude !== "number") {
       throw new Error("INVALID_GPS_COORDINATES");
     }
-
-    url = `https://api.aladhan.com/v1/timings/${dateParam}?latitude=${encodeURIComponent(latitude)}&longitude=${encodeURIComponent(longitude)}&method=3`;
-    source = "gps";
+    url = `https://api.aladhan.com/v1/timings/${dateParam}?latitude=${encodeURIComponent(latitude)}&longitude=${encodeURIComponent(longitude)}&method=${method}`;
   } else {
-    const { city, country } = location.data;
-    if (!city || !country) {
-      throw new Error("INVALID_CITY_LOCATION");
-    }
-
-    url = `https://api.aladhan.com/v1/timingsByCity?city=${encodeURIComponent(city)}&country=${encodeURIComponent(country)}&method=3&date=${encodeURIComponent(dateParam)}`;
-    source = "city";
+    const { city, country } = data;
+    if (!city || !country) throw new Error("INVALID_CITY_LOCATION");
+    url = `https://api.aladhan.com/v1/timingsByCity/${dateParam}?city=${encodeURIComponent(city)}&country=${encodeURIComponent(country)}&method=${method}`;
   }
 
   const response = await fetch(url, { cache: "no-store" });
-  if (!response.ok) {
-    throw new Error(`API_REQUEST_FAILED_${response.status}`);
-  }
+  if (!response.ok) throw new Error(`API_REQUEST_FAILED_${response.status}`);
 
   const body = await response.json();
-  if (body.code !== 200 || !body?.data?.timings) {
-    throw new Error("API_INVALID_RESPONSE");
+  if (body.code !== 200 || !body?.data?.timings) throw new Error("API_INVALID_RESPONSE");
+
+  const timings = {};
+  for (const key of [...PRAYER_ORDER, "Sunrise"]) {
+    timings[key] = String(body.data.timings[key] || "00:00").split(" ")[0];
   }
 
-  const cleanedTimings = {};
-  for (const prayerKey of PRAYER_KEYS) {
-    cleanedTimings[prayerKey] = cleanTime(body.data.timings[prayerKey]);
-  }
-
+  const hijri = body.data.date?.hijri;
   return {
     dateKey,
-    timings: cleanedTimings,
+    timings,
+    method,
     fetchedAt: Date.now(),
-    source,
-    timezone: body?.data?.meta?.timezone || ""
+    source: mode,
+    timezone: body.data.meta?.timezone || "",
+    hijri: hijri
+      ? {
+          day: Number(hijri.day),
+          month: hijri.month?.ar || "",
+          year: hijri.year,
+          weekday: hijri.weekday?.ar || ""
+        }
+      : null
   };
 }
-
-function cleanTime(value) {
-  if (!value) {
-    return "00:00";
-  }
-  return String(value).split(" ")[0];
-}
-
-function getDateKey(date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function toApiDate(dateKey) {
-  const [year, month, day] = dateKey.split("-");
-  return `${day}-${month}-${year}`;
-}
-

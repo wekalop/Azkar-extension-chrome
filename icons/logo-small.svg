@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>AzkarV1 — Mihrab (small sizes)</title>
+  <defs>
+    <linearGradient id="bg" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17806B"/>
+      <stop offset="1" stop-color="#0A3F35"/>
+    </linearGradient>
+    <mask id="cut">
+      <rect width="128" height="128" fill="#fff"/>
+      <circle cx="74" cy="68" r="16" fill="#000"/>
+    </mask>
+  </defs>
+  <rect width="128" height="128" rx="26" fill="url(#bg)"/>
+  <path d="M33 108V66C33 42 48 27 64 14C80 27 95 42 95 66V108" fill="none" stroke="#E6C36E" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M22 108H106" stroke="#E6C36E" stroke-width="13" stroke-linecap="round"/>
+  <circle cx="64" cy="76" r="20" fill="#E6C36E" mask="url(#cut)"/>
+</svg>
